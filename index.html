@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-lVo3fyb9CVl1A+xRaGYFy7/5SjOpbT01YQjVZwgrOII='; style-src 'sha256-s/DW7GMe98yLM7FLwYZHOfUg41UlLI6xXDy2ixFUHL0='; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Approval</title>
+<style>
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0 auto; padding: 16px; max-width: 640px; font: 18px/1.45 system-ui, sans-serif; color: #111; background: #fff; }
+h1 { font-size: 26px; margin: 8px 0 16px; }
+h2 { font-size: 22px; margin: 24px 0 8px; }
+button { display: block; width: 100%; min-height: 60px; margin: 16px 0; border: 0; border-radius: 12px; font: inherit; font-size: 21px; font-weight: 700; color: #fff; background: #0b57d0; }
+button:disabled { background: #767676; }
+input, textarea { display: block; width: 100%; margin: 8px 0; padding: 12px; border: 2px solid #555; border-radius: 8px; font: inherit; color: #111; background: #fff; }
+textarea { height: 170px; font: 16px/1.4 monospace; word-break: break-all; }
+dl { margin: 0; }
+dt { margin-top: 12px; font-size: 16px; color: #444; }
+dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.main dd { font-size: 24px; }
+.main dd.hash { font: 700 20px/1.6 monospace; }
+.hash span { display: inline-block; margin-right: 10px; }
+.box { margin: 12px 0; padding: 14px; border-radius: 10px; border: 2px solid #555; background: #f2f2f2; }
+.good { border-color: #146c2e; background: #e6f4ea; }
+.bad { border-color: #b3261e; background: #fce8e6; }
+</style>
+</head>
+<body>
+<h1>Approval</h1>
+<p id="message" class="box" role="status">This page needs JavaScript. If this text stays, the page cannot be used in this browser.</p>
+
+<section id="request" hidden>
+  <p id="test-note" class="box good" hidden>This is a harmless test. Nothing will be installed or changed.</p>
+  <p id="expiry" class="box"></p>
+  <dl id="main-fields" class="main"></dl>
+  <button id="approve" type="button" disabled>Approve</button>
+  <p id="approve-status" class="box bad" role="status" hidden></p>
+  <div id="result" hidden>
+    <p class="box good">Signed. Copy the code and paste it in the chat.</p>
+    <button id="copy-code" type="button">Copy code</button>
+    <p id="copy-code-status" role="status"></p>
+    <textarea id="code" readonly aria-label="Approval code"></textarea>
+  </div>
+  <h2>All details</h2>
+  <dl id="all-fields"></dl>
+</section>
+
+<section id="create" hidden>
+  <h2>Create a passkey</h2>
+  <p>Only needed once. To approve something, open the link you received instead.</p>
+  <label for="label">Name for this passkey, for example: test</label>
+  <input id="label" type="text" maxlength="40" autocomplete="off" autocapitalize="none">
+  <button id="create-button" type="button">Create passkey</button>
+  <p id="create-status" class="box bad" role="status" hidden></p>
+  <div id="created" hidden>
+    <p class="box good">Passkey created. Copy the public key below. It is not secret.</p>
+    <button id="copy-key" type="button">Copy public key</button>
+    <p id="copy-key-status" role="status"></p>
+    <textarea id="public-key" readonly aria-label="Public key"></textarea>
+    <h2>Fingerprint (SHA-256)</h2>
+    <p id="fingerprint" class="box hash"></p>
+  </div>
+</section>
+
+<script>
+"use strict";
+(function () {
+  const MAX_TEXT_BYTES = 4096;
+  const FIELDS = ["approval-format", "operation", "plugin", "new-version", "new-file", "new-sha256", "new-size", "old-version", "old-file", "old-sha256", "plugin-data", "backup-id", "backup-sha256", "change", "register", "created", "expires", "nonce"];
+  const OPERATIONS = ["deploy", "rollback", "test"];
+  const OPERATION_NAMES = {
+    deploy: "deploy (install a new version)",
+    rollback: "rollback (go back to an earlier version)",
+    test: "test (nothing is installed)"
+  };
+  // Fixed start of every P-256 public key in SPKI form.
+  const P256_PREFIX = "3059301306072a8648ce3d020106082a8648ce3d03010703420004";
+
+  const byId = function (id) { return document.getElementById(id); };
+
+  class Refusal extends Error {}
+
+  function showMessage(text) {
+    const box = byId("message");
+    box.textContent = text;
+    box.classList.add("bad");
+    box.hidden = false;
+  }
+
+  function showStatus(id, text) {
+    const box = byId(id);
+    box.textContent = text;
+    box.hidden = text === "";
+  }
+
+  function toHex(bytes) {
+    return Array.from(bytes, function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+  }
+
+  function toBase64(bytes) {
+    let binary = "";
+    for (const b of bytes) { binary += String.fromCharCode(b); }
+    return btoa(binary);
+  }
+
+  function toBase64Url(bytes) {
+    return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function fromBase64Url(text) {
+    if (!/^[A-Za-z0-9_-]+$/.test(text) || text.length % 4 === 1) { return null; }
+    const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = Uint8Array.from(binary, function (c) { return c.charCodeAt(0); });
+    return toBase64Url(bytes) === text ? bytes : null;
+  }
+
+  async function sha256(bytes) {
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  }
+
+  function parseTime(value) {
+    if (!/^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\dZ$/.test(value)) { return NaN; }
+    const iso = value.slice(0, 11) + value.slice(11, 19).replace(/-/g, ":");
+    const time = Date.parse(iso + "Z");
+    if (Number.isNaN(time) || new Date(time).toISOString() !== iso + ".000Z") { return NaN; }
+    return time;
+  }
+
+  function parseText(text) {
+    const wrong = function (key) { return new Refusal("This request is not valid (" + key + "). Do not approve it. Ask for a new link."); };
+    const lines = text.split("\n");
+    if (lines.length !== FIELDS.length) { throw wrong("number of lines"); }
+    const values = Object.create(null);
+    FIELDS.forEach(function (key, i) {
+      const start = key + ": ";
+      const value = lines[i].slice(start.length);
+      if (!lines[i].startsWith(start) || !/^[A-Za-z0-9._-]+$/.test(value)) { throw wrong(key); }
+      values[key] = value;
+    });
+    if (values["approval-format"] !== "1") { throw wrong("approval-format"); }
+    if (!OPERATIONS.includes(values.operation)) { throw wrong("operation"); }
+    for (const key of ["new-sha256", "old-sha256", "backup-sha256"]) {
+      if (values[key] !== "-" && !/^[0-9a-f]{64}$/.test(values[key])) { throw wrong(key); }
+    }
+    if (!/^(-|[0-9]+)$/.test(values["new-size"])) { throw wrong("new-size"); }
+    if (!/^[0-9a-f]{32}$/.test(values.nonce)) { throw wrong("nonce"); }
+    for (const key of ["created", "expires"]) {
+      if (Number.isNaN(parseTime(values[key]))) { throw wrong(key); }
+    }
+    let needed = [];
+    if (values.operation !== "test") { needed = ["plugin", "new-version", "new-file", "new-sha256", "new-size"]; }
+    if (values.operation === "rollback") { needed = needed.concat(["backup-id", "backup-sha256"]); }
+    for (const key of needed) {
+      if (values[key] === "-") { throw wrong(key); }
+    }
+    return values;
+  }
+
+  async function readLink(fragment) {
+    const parts = fragment.split(".");
+    if (parts[0] !== "v1") { throw new Refusal("This link has an unknown version. Ask for a new link."); }
+    if (parts.length !== 3) { throw new Refusal("This link is incomplete or damaged. Ask for a new link."); }
+    if (parts[1].length > Math.ceil(MAX_TEXT_BYTES * 4 / 3)) { throw new Refusal("This link is too large. Do not approve it."); }
+    const bytes = fromBase64Url(parts[1]);
+    if (bytes === null) { throw new Refusal("This link is incomplete or damaged. Ask for a new link."); }
+    if (bytes.length > MAX_TEXT_BYTES) { throw new Refusal("This link is too large. Do not approve it."); }
+    const digest = await sha256(bytes);
+    if (toHex(digest).slice(0, 16) !== parts[2]) { throw new Refusal("This link is damaged: the check number is wrong. Ask for a new link."); }
+    let text;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch (error) {
+      throw new Refusal("This request is not valid text. Do not approve it.");
+    }
+    return { digest: digest, values: parseText(text) };
+  }
+
+  function addField(list, name, value, isHash) {
+    const term = document.createElement("dt");
+    const data = document.createElement("dd");
+    term.textContent = name;
+    if (isHash && value !== "-") {
+      data.className = "hash";
+      for (const group of value.match(/.{1,8}/g)) {
+        const span = document.createElement("span");
+        span.textContent = group;
+        data.appendChild(span);
+      }
+    } else {
+      data.textContent = value;
+    }
+    list.append(term, data);
+  }
+
+  function explain(error, signing) {
+    const name = error && error.name;
+    if (name === "NotAllowedError") {
+      return signing
+        ? "Nothing was signed. You cancelled, it took too long, or this phone has no passkey for this page. Try again. If you opened this page inside another app, open it in Safari or Chrome."
+        : "No passkey was created. You cancelled or it took too long. Try again. If you opened this page inside another app, open it in Safari or Chrome.";
+    }
+    if (name === "NotSupportedError" || name === "ConstraintError") {
+      return "This phone or browser does not support the needed kind of passkey. Check that a screen lock is set, and use Safari or Chrome.";
+    }
+    if (name === "SecurityError") { return "The browser does not allow passkeys on this address."; }
+    return "It did not work (" + String(name || "unknown error") + "). Try again.";
+  }
+
+  async function copyFrom(fieldId, statusId) {
+    const field = byId(fieldId);
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(field.value);
+      copied = true;
+    } catch (error) {
+      field.focus();
+      field.select();
+      field.setSelectionRange(0, field.value.length);
+      try { copied = document.execCommand("copy"); } catch (ignored) { copied = false; }
+    }
+    showStatus(statusId, copied ? "Copied." : "Copying failed. Press and hold the text below, choose Select all, then Copy.");
+  }
+
+  function openRequest(request) {
+    const values = request.values;
+    const expires = parseTime(values.expires);
+    const button = byId("approve");
+    let busy = false;
+    let signed = false;
+
+    const main = byId("main-fields");
+    addField(main, "Operation", OPERATION_NAMES[values.operation], false);
+    addField(main, "Plugin", values.plugin, false);
+    addField(main, "New version", values["new-version"], false);
+    addField(main, "SHA-256 of the new file", values["new-sha256"], true);
+    const all = byId("all-fields");
+    for (const key of FIELDS) { addField(all, key, values[key], false); }
+    byId("test-note").hidden = values.operation !== "test";
+
+    const refresh = function () {
+      const left = expires - Date.now();
+      const expired = left <= 0;
+      const box = byId("expiry");
+      box.classList.toggle("bad", expired);
+      box.textContent = expired
+        ? "EXPIRED. This request can no longer be approved. Ask for a new link."
+        : "Valid until " + new Date(expires).toLocaleString() + " (" + Math.ceil(left / 60000) + " minutes left).";
+      button.disabled = busy || expired;
+      button.hidden = signed;
+      return expired;
+    };
+
+    button.addEventListener("click", async function () {
+      if (busy || signed || refresh()) { return; }
+      busy = true;
+      button.disabled = true;
+      showStatus("approve-status", "");
+      try {
+        const credential = await navigator.credentials.get({
+          publicKey: {
+            challenge: request.digest,
+            rpId: location.hostname,
+            userVerification: "required",
+            timeout: 120000
+          }
+        });
+        const response = credential.response;
+        byId("code").value = ["FSA1"].concat(
+          [response.signature, response.authenticatorData, response.clientDataJSON].map(function (part) {
+            return toBase64Url(new Uint8Array(part));
+          })
+        ).join(".");
+        signed = true;
+        byId("result").hidden = false;
+      } catch (error) {
+        showStatus("approve-status", explain(error, true));
+      }
+      busy = false;
+      refresh();
+    });
+    byId("copy-code").addEventListener("click", function () { copyFrom("code", "copy-code-status"); });
+
+    refresh();
+    setInterval(refresh, 1000);
+    byId("request").hidden = false;
+  }
+
+  function openCreate() {
+    const button = byId("create-button");
+    button.addEventListener("click", async function () {
+      const label = byId("label").value.trim();
+      if (label === "") {
+        showStatus("create-status", "Type a name first, for example: test");
+        return;
+      }
+      button.disabled = true;
+      showStatus("create-status", "");
+      try {
+        const credential = await navigator.credentials.create({
+          publicKey: {
+            challenge: crypto.getRandomValues(new Uint8Array(32)),
+            rp: { id: location.hostname, name: "Approval" },
+            user: { id: crypto.getRandomValues(new Uint8Array(16)), name: label, displayName: label },
+            pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+            authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "required" },
+            attestation: "none",
+            timeout: 120000
+          }
+        });
+        const spki = credential.response.getPublicKey();
+        const key = spki === null ? new Uint8Array(0) : new Uint8Array(spki);
+        if (credential.response.getPublicKeyAlgorithm() !== -7 || key.length !== 91 || !toHex(key).startsWith(P256_PREFIX)) {
+          showStatus("create-status", "The phone made a passkey of the wrong kind. Delete it in the phone's password settings.");
+          return;
+        }
+        byId("public-key").value = toBase64(key);
+        byId("fingerprint").textContent = toHex(await sha256(key)).match(/.{4}/g).join(" ");
+        button.hidden = true;
+        byId("created").hidden = false;
+      } catch (error) {
+        showStatus("create-status", explain(error, false));
+        button.disabled = false;
+      }
+    });
+    byId("copy-key").addEventListener("click", function () { copyFrom("public-key", "copy-key-status"); });
+    byId("create").hidden = false;
+  }
+
+  async function start() {
+    if (window.top !== window.self) {
+      showMessage("This page does not work inside another page. Open the link directly in Safari or Chrome.");
+      return;
+    }
+    if (location.protocol !== "https:" && location.hostname !== "localhost") {
+      showMessage("This page only works over a secure connection (https).");
+      return;
+    }
+    if (!window.PublicKeyCredential || !navigator.credentials || !window.crypto || !crypto.subtle
+        || !window.AuthenticatorAttestationResponse || !("getPublicKey" in AuthenticatorAttestationResponse.prototype)) {
+      showMessage("This browser does not support passkeys. Open this page in an up-to-date Safari or Chrome.");
+      return;
+    }
+    // Another link opened in the same tab only changes the part after the hash sign: start again.
+    window.addEventListener("hashchange", function () { location.reload(); });
+    const fragment = location.hash.slice(1);
+    if (fragment === "") {
+      byId("message").hidden = true;
+      openCreate();
+      return;
+    }
+    try {
+      const request = await readLink(fragment);
+      byId("message").hidden = true;
+      openRequest(request);
+    } catch (error) {
+      showMessage(error instanceof Refusal ? error.message : "This link could not be read. Do not approve it.");
+    }
+  }
+
+  start();
+})();
+</script>
+</body>
+</html>
