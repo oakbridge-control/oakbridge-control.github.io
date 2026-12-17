@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-lVo3fyb9CVl1A+xRaGYFy7/5SjOpbT01YQjVZwgrOII='; style-src 'sha256-s/DW7GMe98yLM7FLwYZHOfUg41UlLI6xXDy2ixFUHL0='; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-wiDYA3T6VMfzI4tktgoZSOzIDJu6kK+ddsvoGA1oGjQ='; style-src 'sha256-ioIlRzGbAMUYw5mRbEYx8zq8kmacSClULHwVWl/Mf7o='; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
@@ -23,6 +23,9 @@ dt { margin-top: 12px; font-size: 16px; color: #444; }
 dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
 .main dd { font-size: 24px; }
 .main dd.hash { font: 700 20px/1.6 monospace; }
+.change dt { margin-top: 8px; }
+.change dd { font-size: 20px; }
+.back { border-color: #8a5300; background: #fff1d6; font-weight: 700; }
 .hash span { display: inline-block; margin-right: 10px; }
 .box { margin: 12px 0; padding: 14px; border-radius: 10px; border: 2px solid #555; background: #f2f2f2; }
 .good { border-color: #146c2e; background: #e6f4ea; }
@@ -35,6 +38,7 @@ dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
 
 <section id="request" hidden>
   <p id="test-note" class="box good" hidden>This is a harmless test. Nothing will be installed or changed.</p>
+  <p id="rollback-note" class="box back" hidden>GOING BACK: an earlier version replaces the one installed now.</p>
   <p id="expiry" class="box"></p>
   <dl id="main-fields" class="main"></dl>
   <button id="approve" type="button" disabled>Approve</button>
@@ -77,6 +81,7 @@ dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
     rollback: "rollback (go back to an earlier version)",
     test: "test (nothing is installed)"
   };
+  const DATA_NAMES = [["keep", "stays as it is"], ["restore", "is replaced by the backup"]];
   // Fixed start of every P-256 public key in SPKI form.
   const P256_PREFIX = "3059301306072a8648ce3d020106082a8648ce3d03010703420004";
 
@@ -196,6 +201,19 @@ dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
     list.append(term, data);
   }
 
+  function addChange(list, values) {
+    const data = DATA_NAMES.find(function (pair) { return pair[0] === values["plugin-data"]; });
+    const back = values.operation === "rollback";
+    list.classList.add("change");
+    addField(list, "Operation", OPERATION_NAMES[values.operation], false);
+    addField(list, "Plugin", values.plugin, false);
+    addField(list, back ? "New version (the earlier one)" : "New version", values["new-version"], false);
+    addField(list, "Old version (installed now)", values["old-version"], false);
+    addField(list, "Data of the plugin", data ? data[1] : "unknown (" + values["plugin-data"] + "). Do not approve.", false);
+    if (back) { addField(list, "Backup", values["backup-id"], false); }
+    addField(list, "Checksum of the new file, first 16 of 64 characters (complete below)", values["new-sha256"].slice(0, 16), true);
+  }
+
   function explain(error, signing) {
     const name = error && error.name;
     if (name === "NotAllowedError") {
@@ -233,13 +251,18 @@ dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
     let signed = false;
 
     const main = byId("main-fields");
-    addField(main, "Operation", OPERATION_NAMES[values.operation], false);
-    addField(main, "Plugin", values.plugin, false);
-    addField(main, "New version", values["new-version"], false);
-    addField(main, "SHA-256 of the new file", values["new-sha256"], true);
+    if (values.operation === "test") {
+      addField(main, "Operation", OPERATION_NAMES[values.operation], false);
+      addField(main, "Plugin", values.plugin, false);
+      addField(main, "New version", values["new-version"], false);
+      addField(main, "SHA-256 of the new file", values["new-sha256"], true);
+    } else {
+      addChange(main, values);
+    }
     const all = byId("all-fields");
     for (const key of FIELDS) { addField(all, key, values[key], false); }
     byId("test-note").hidden = values.operation !== "test";
+    byId("rollback-note").hidden = values.operation !== "rollback";
 
     const refresh = function () {
       const left = expires - Date.now();
